@@ -6,7 +6,184 @@
 #include "fqterm_config.h"
 #include "fqterm_filedialog.h"
 
+#include <QFileInfo>
+#include <QStringList>
+#include <QTextCodec>
+#include <QUrl>
+
 namespace FQTerm {
+
+namespace {
+
+// Decode an RFC 5987 / RFC 6266 extended parameter value, e.g.
+// UTF-8''2916066627206915312.jpg or UTF-8''%E4%B8%AD%E6%96%87.jpg.
+QString decodeExtParamValue(const QString &value) {
+  QString v = value.trimmed();
+  if (v.size() >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    v = v.mid(1, v.size() - 2);
+  }
+
+  QString charset = QStringLiteral("UTF-8");
+  QString encoded = v;
+  int firstQuote = v.indexOf('\'');
+  int secondQuote = firstQuote >= 0 ? v.indexOf('\'', firstQuote + 1) : -1;
+  if (firstQuote >= 0 && secondQuote > firstQuote) {
+    charset = v.left(firstQuote).trimmed();
+    encoded = v.mid(secondQuote + 1);
+  }
+
+  QByteArray bytes = QByteArray::fromPercentEncoding(encoded.toLatin1());
+  QTextCodec *codec = QTextCodec::codecForName(charset.toLatin1());
+  if (codec != NULL) {
+    return codec->toUnicode(bytes);
+  }
+  return QString::fromUtf8(bytes);
+}
+
+// Decode a regular header parameter value that may contain raw UTF-8 bytes.
+QString decodeHeaderValue(const QString &value) {
+  QByteArray raw = value.toLatin1();
+  QTextCodec::ConverterState state;
+  QTextCodec *utf8 = QTextCodec::codecForName("UTF-8");
+  if (utf8 != NULL) {
+    QString decoded = utf8->toUnicode(raw.constData(), raw.size(), &state);
+    if (state.invalidChars == 0) {
+      return decoded;
+    }
+  }
+  return QString::fromLatin1(raw);
+}
+
+QString sanitizeFileName(const QString &name) {
+  QString result = name;
+  result.replace('\\', '/');
+  int slash = result.lastIndexOf('/');
+  if (slash >= 0) {
+    result = result.mid(slash + 1);
+  }
+  QString cleaned;
+  for (int i = 0; i < result.size(); ++i) {
+    QChar c = result.at(i);
+    if (c.unicode() >= 0x20 && c.unicode() != 0x7f) {
+      cleaned.append(c);
+    }
+  }
+  cleaned = cleaned.trimmed();
+  if (cleaned == "." || cleaned == "..") {
+    return QString();
+  }
+  return cleaned;
+}
+
+// Extract the filename from a Content-Disposition header. Supports both
+// filename="..." (RFC 6266) and filename*=UTF-8''... (RFC 5987).
+QString parseContentDispositionFileName(const QByteArray &header) {
+  if (header.isEmpty()) {
+    return QString();
+  }
+
+  // Treat the header as Latin-1 so indices correspond to raw bytes; the
+  // actual values are decoded according to their own encoding afterwards.
+  QString h = QString::fromLatin1(header);
+  QString plainName;
+  QString extName;
+
+  int i = 0;
+  while (i < h.size()) {
+    while (i < h.size() && (h.at(i).isSpace() || h.at(i) == ';')) {
+      ++i;
+    }
+    if (i >= h.size()) {
+      break;
+    }
+
+    int eq = h.indexOf('=', i);
+    if (eq < 0) {
+      break;
+    }
+    int semi = h.indexOf(';', i);
+    if (semi >= 0 && semi < eq) {
+      i = semi + 1;
+      continue;
+    }
+
+    QString key = h.mid(i, eq - i).trimmed().toLower();
+    i = eq + 1;
+    while (i < h.size() && h.at(i).isSpace()) {
+      ++i;
+    }
+
+    QString value;
+    if (i < h.size() && h.at(i) == '"') {
+      ++i;
+      QString raw;
+      while (i < h.size()) {
+        QChar c = h.at(i++);
+        if (c == '\\' && i < h.size()) {
+          raw.append(h.at(i++));
+        } else if (c == '"') {
+          break;
+        } else {
+          raw.append(c);
+        }
+      }
+      value = raw;
+      while (i < h.size() && h.at(i) != ';') {
+        ++i;
+      }
+    } else {
+      int start = i;
+      while (i < h.size() && h.at(i) != ';') {
+        ++i;
+      }
+      value = h.mid(start, i - start).trimmed();
+    }
+
+    if (key == QLatin1String("filename*")) {
+      if (extName.isEmpty()) {
+        extName = decodeExtParamValue(value);
+      }
+    } else if (key == QLatin1String("filename")) {
+      if (plainName.isEmpty()) {
+        plainName = decodeHeaderValue(value);
+      }
+    }
+  }
+
+  return sanitizeFileName(!extName.isEmpty() ? extName : plainName);
+}
+
+// Best-effort filename extraction from the URL. Handles URLs such as
+// https://host/att.php?s.9.123.456.jpg where the path itself is generic.
+QString fileNameFromUrl(const QUrl &url) {
+  QString name = QFileInfo(url.path()).fileName();
+  if (!name.isEmpty()) {
+    QString suffix = QFileInfo(name).suffix().toLower();
+    static const QStringList genericSuffixes = QStringList()
+        << "php" << "asp" << "aspx" << "jsp" << "cgi" << "do" << "action"
+        << "html" << "htm";
+    if (!suffix.isEmpty() && !genericSuffixes.contains(suffix)) {
+      return sanitizeFileName(name);
+    }
+  }
+
+  QString query = url.query(QUrl::FullyDecoded);
+  if (!query.isEmpty() && !query.contains('&')) {
+    QString candidate = query;
+    int eq = candidate.indexOf('=');
+    if (eq >= 0) {
+      candidate = candidate.mid(eq + 1);
+    }
+    candidate = candidate.section('/', -1);
+    QFileInfo fi(candidate);
+    if (!fi.suffix().isEmpty()) {
+      return sanitizeFileName(candidate);
+    }
+  }
+  return sanitizeFileName(name);
+}
+
+}  // namespace
 
 QMap<QString, int> FQTermHttp::downloadMap_;
 QMutex FQTermHttp::mutex_;
@@ -63,7 +240,7 @@ void FQTermHttp::getLink(const QUrl& url, bool preview) {
     }
   }
   if (!(netreply_ && netreply_->hasRawHeader("Location"))) {
-    cacheFileName_ = QFileInfo(u.path()).fileName();
+    cacheFileName_ = fileNameFromUrl(u);
   }
   if(netreply_){
     netreply_->blockSignals(true);
@@ -85,7 +262,7 @@ void FQTermHttp::httpResponse() {
     if (u.isRelative() ) {
       u=netreply_->url().resolved(u);
     }
-    cacheFileName_ = QFileInfo(u.path()).fileName(); // update filename
+    cacheFileName_ = fileNameFromUrl(u); // update filename
     getLink(u,isPreview_);
     return;
   }
@@ -96,19 +273,13 @@ void FQTermHttp::httpResponse() {
   ValueString = netreply_->header(QNetworkRequest::ContentLengthHeader).toString();
   int FileLength = ValueString.toInt();
 
-  ValueString = netreply_->rawHeader("Content-Disposition");
-  //	ValueString = ValueString.mid(ValueString.find(';') + 1).stripWhiteSpace();
-  //	if(ValueString.lower().find("filename") == 0)
-  //	m_strHttpFile = ValueString.mid(ValueString.find('=') + 1).stripWhiteSpace();
-  if (ValueString.right(1) != ";") {
-    ValueString += ";";
+  QString headerFileName =
+      parseContentDispositionFileName(netreply_->rawHeader("Content-Disposition"));
+  if (!headerFileName.isEmpty()) {
+    cacheFileName_ = headerFileName;
   }
-  QRegExp re("filename=.*;", Qt::CaseInsensitive);
-  re.setMinimal(true);
-  //Dont FIXME:this will also split filenames with ';' inside, does anyone really do this?
-  int pos = re.indexIn(ValueString);
-  if (pos != -1) {
-    cacheFileName_ = ValueString.mid(pos + 9, re.matchedLength() - 10);
+  if (cacheFileName_.isEmpty()) {
+    cacheFileName_ = fileNameFromUrl(netreply_->url());
   }
   //cacheFileName_ = encoding2unicode(cacheFileName_.toLatin1(), serverEncodingID_);
   filename = cacheFileName_;
